@@ -1,0 +1,1155 @@
+---
+title: "DataCleaning and Analysis"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+options(scipen = 200)
+library(haven)
+library(dplyr)
+library(tidyr)
+library(tidyverse)
+library(gtsummary)
+library(survival)
+library(lubridate)
+library(lme4)  
+library(lmerTest)
+library(fdapace)
+library(brolgar)
+```
+
+### Clean DHEC Cases Data Set
+
+```{r}
+## read SAS dataset
+DHEC_cases <- read_sas('C:/Big Data/HIV Data_8.26.21/li_dhec_cases0821.sas7bdat')
+# DHEC_cases <- read_sas("C:\\ResearchWork_Yunqing\\Data\\HIV Data_8.26.21\\li_dhec_cases0821.sas7bdat")
+DHEC_cases
+```
+
+```{r}
+# Select participants having HIV diagnosis between 2005 and 2020 and age >= 18
+
+# clean the cases dataset
+DHEC_cases_clean <- DHEC_cases %>%
+    mutate(
+        # get AIDS/HIV diagnosis year
+        AIDS_DX_year = as.numeric(substr(DATE_OF_AIDS_DX, 1, 4)),
+        HIV_DX_year = as.numeric(substr(DATE_OF_HIV_DX, 1, 4)),
+        
+        # get AIDS/HIV diagnosis month
+        AIDS_DX_month = substr(DATE_OF_AIDS_DX, 5, 6),
+        HIV_DX_month = substr(DATE_OF_HIV_DX, 5, 6),
+        
+        # if no month, set to '06'
+        AIDS_DX_month = ifelse(AIDS_DX_month == '..', '06', AIDS_DX_month),
+        HIV_DX_month = ifelse(HIV_DX_month == '..', '06', HIV_DX_month),
+        
+        # format
+        AIDS_DX_month = as.numeric(AIDS_DX_month),
+        HIV_DX_month = as.numeric(HIV_DX_month),
+        
+        # use earlier diagnosis time as the dx_yr and dx_mth
+        dx_yr = ifelse(is.na(AIDS_DX_year) & !is.na(HIV_DX_year),HIV_DX_year,
+                 ifelse(!is.na(AIDS_DX_year) & is.na(HIV_DX_year),AIDS_DX_year,
+                  ifelse(AIDS_DX_year + AIDS_DX_month / 12 < HIV_DX_year + HIV_DX_month / 12, AIDS_DX_year, HIV_DX_year))),
+        dx_mth = ifelse(is.na(AIDS_DX_month) & !is.na(HIV_DX_month),HIV_DX_month,
+                       ifelse(!is.na(AIDS_DX_month) & is.na(HIV_DX_month),AIDS_DX_month,
+                        ifelse(AIDS_DX_year + AIDS_DX_month / 12 < HIV_DX_year + HIV_DX_month / 12, AIDS_DX_month, HIV_DX_month))),
+        
+        # set death time
+        d_yr = as.numeric(substr(DEATH_HARS, 1, 4)),
+        d_mth = as.numeric(substr(DEATH_HARS, 5, 6))
+    ) %>%
+    
+    # select useful variables
+    select(-c(BIRTH_HARS, DEATH_HARS, DATE_OF_HIV_DX, AIDS_DX_year, HIV_DX_year, AIDS_DX_month, HIV_DX_month)) %>%
+    
+    # remove nonsense observations (die before diagnosis)
+    filter(is.na(d_yr) | is.na(dx_yr) | (d_yr + d_mth / 12 >= dx_yr + dx_mth / 12)) %>%
+    
+    mutate(
+        # set age group
+        age = ifelse(is.na(AGE_AT_AIDS_DX), AGE_AT_HIV_DX, AGE_AT_AIDS_DX),
+        agegp = cut(age, breaks = c(0, 30, 40, 50, 60, 150), include.lowest = T,
+                    labels = c('18-30','30-40','40-50','50-60','>60')),
+        
+        # set sex
+        sex = as.factor(SEX_HARS),
+        
+        # set race
+        race = as.factor(ifelse(RACE_HARS %in% c('Black', 'White', 'Hisp'), RACE_HARS, 'Others')),
+        
+        # set risk
+        risk = case_when(RISK_HARS %in% c('01) MSM') ~ 'MSM',
+                         RISK_HARS %in% c('02) Injecting Drug Use','03) MSM/Injecting Drug Use') ~ 'MSM/IDU',
+                         RISK_HARS %in% c('05) Heterosexual') ~ 'Heterosexual'),
+        risk = as.factor(ifelse(is.na(risk), 'Others', risk))
+        ) %>%
+    
+    # select useful variables
+    dplyr::select(-c(AGE_AT_AIDS_DX, AGE_AT_HIV_DX, SEX_HARS, RACE_HARS, RISK_HARS)) %>%
+  
+    #detect  urban or rural county
+    mutate(
+    county=ifelse(COUNTY_AT_HIV_DX=='','OTHER/UNKNOWN',COUNTY_AT_HIV_DX),
+    
+    region=case_when(
+    str_detect(county, "ABBEVILLE|ALLENDALE|BAMBERG|BARNWELL|CHEROKEE|CHESTERFIELD|CLARENDON|COLLETON|DILLON|GEORGETOWN|GREENWOOD|HAMPTON|LEE|MARION|MARLBORO|MCCORMICK|NEWBERRY|OCONEE|ORANGEBURG|WILLIAMSBURG") ~ "Rural",
+    str_detect(county,"OTHER/UNKNOWN") ~ "Other/Unknown"),
+    region=ifelse(region %in% c("Rural","Other/Unknown"),region, "Urban")
+    ) %>% 
+    # select useful variables
+    dplyr::select(-c(COUNTY_AT_HIV_DX, COUNTY_AT_AIDS_DX))
+
+
+DHEC_cases_clean <- DHEC_cases_clean %>%
+    dplyr::select(RFA_ID:region) %>%
+    filter(dx_yr %in% 2005:2020) %>% 
+    filter(age >= 18)
+DHEC_cases_clean 
+```
+
+### Clean DHEC Tests Data Set
+
+```{r}
+## read SAS dataset
+DHEC_tests <- read_sas('C:/Big Data/HIV Data_8.26.21/li_dhec_tests0821.sas7bdat')
+# DHEC_tests <- read_sas("C:\\ResearchWork_Yunqing\\Data\\HIV Data_8.26.21\\li_dhec_tests0821.sas7bdat")
+DHEC_tests
+```
+
+#### DHEC Tests CD4 Data Set
+
+```{r}
+# Clean the DHEC test CD4 dataset
+DHEC_tests_CD4 <- DHEC_tests %>%
+    # select useful columns
+    select(RFA_ID, TEST, TEST_RESULTS, RESULT_INTERPRETATION, TESTDATE, TIME_DXDATE_TESTDATE) %>%
+    # Test should be 'VL', Test results should not be empty, Time should be > 0
+    filter(TEST_RESULTS != '',
+           TIME_DXDATE_TESTDATE >= 0,
+           TEST == 'CD4#') %>%
+    # change data format
+    mutate(CD4 = as.numeric(TEST_RESULTS)) %>%
+    # select useful columns
+    select(RFA_ID, TIME_DXDATE_TESTDATE, CD4) %>%
+    # arrange
+    arrange(RFA_ID, TIME_DXDATE_TESTDATE) %>%
+    filter(RFA_ID %in% DHEC_cases_clean$RFA_ID)
+DHEC_tests_CD4
+```
+
+#### DHEC Tests VL Data Set
+
+```{r}
+# Clean the DHEC test VL dataset
+DHEC_tests_VL <- DHEC_tests %>%
+    # select useful columns
+    select(RFA_ID, TEST, TEST_RESULTS, RESULT_INTERPRETATION, TESTDATE, TIME_DXDATE_TESTDATE) %>%
+    # Test should be 'VL', Test results should not be empty, Time should be > 0
+    filter(TEST_RESULTS != '',
+           TIME_DXDATE_TESTDATE >= 0,
+           TEST == 'VL') %>%
+    # change data format
+    mutate(VL = as.numeric(TEST_RESULTS)) %>%
+    # select useful columns
+    select(RFA_ID, TIME_DXDATE_TESTDATE, RESULT_INTERPRETATION, VL) %>%
+    # arrange
+    arrange(RFA_ID, TIME_DXDATE_TESTDATE) %>%
+    # rename
+    rename('VL_interpretation' = RESULT_INTERPRETATION) %>%
+    
+    # delete unknown VL_interpretation
+    filter(VL_interpretation != 'I',
+           VL_interpretation != '') %>%
+    mutate(
+        # adjust VL_interpretation
+        VL_interpretation = ifelse(VL_interpretation != '=' &
+                                       (VL > 200), '=', VL_interpretation),
+        VL_interpretation = ifelse(VL_interpretation == '>' &
+                                       (VL == 200), '=', VL_interpretation),
+        VL_interpretation = ifelse(VL_interpretation == '' &
+                                       (VL == 200), '<', VL_interpretation)
+    ) %>%
+    filter(RFA_ID %in% DHEC_cases_clean$RFA_ID) %>% 
+  mutate(logVL=log(VL),
+         RFA_ID)
+
+DHEC_tests_VL %>% nrow()
+DHEC_tests_VL %>% distinct() %>% nrow()
+DHEC_tests_VL %>% distinct(RFA_ID, TIME_DXDATE_TESTDATE) %>% nrow()
+# DHEC_tests_VL$RFA_ID %>% unique %>% length
+```
+
+### Clean DHEC UB Data Set
+
+#### Comorbidity
+
+```{r, warning=FALSE}
+# Clean up ICD9 and ICD10 information and using comorbidity package to grab comorbidity ICD code information
+
+library(comorbidity)
+library(tidyr)
+
+UB <- read_sas('C:/Big Data/HIV Data_8.26.21/li_ub_allpayer0821.sas7bdat')
+UB.select <- UB %>% dplyr::select(c(RFA_ID, ADMD, ADMMTH, ADMYEAR, PDIAG, SDIAG1, SDIAG2, SDIAG3, SDIAG4, SDIAG5, SDIAG6, SDIAG7, SDIAG8, SDIAG9, SDIAG10, SDIAG11, SDIAG12, SDIAG13, SDIAG14, SDIAG10_1, SDIAG10_2, SDIAG10_3, SDIAG10_4, SDIAG10_5, SDIAG10_6, SDIAG10_7, SDIAG10_8, SDIAG10_9, SDIAG10_10, SDIAG10_11, SDIAG10_12, SDIAG10_13, SDIAG10_14)) %>% filter(ADMYEAR != 1960) %>%
+    filter(RFA_ID %in% DHEC_cases_clean$RFA_ID)
+UB.select
+```
+
+```{r}
+UB.ICD9.clean <- UB.select %>%
+  # calculate time from diagnosis to admission
+  left_join(., DHEC_cases_clean, by = 'RFA_ID') %>%
+  dplyr::select(c(RFA_ID, PDIAG, SDIAG1, SDIAG2, SDIAG3, SDIAG4, SDIAG5, SDIAG6, SDIAG7, SDIAG8, SDIAG9, SDIAG10, SDIAG11, SDIAG12, SDIAG13, SDIAG14, dx_yr, dx_mth, ADMYEAR, ADMMTH)) %>%
+  mutate(time_dx_admission = ADMYEAR * 365.25 + ADMMTH * 30 - dx_yr * 365.25 - dx_mth * 30) %>%
+  arrange(RFA_ID, ADMYEAR, ADMMTH) %>%
+  gather(., key = 'condition', value = 'ICD9', PDIAG:SDIAG14, factor_key = T, na.rm = T) %>%
+  arrange(RFA_ID, ADMYEAR, ADMMTH) %>%
+  filter(ICD9 != '') %>%
+  dplyr::select(-c(condition)) %>%
+  mutate(group = paste(RFA_ID, ADMYEAR, ADMMTH, sep = '~')) %>%
+  mutate(group_id = group %>% as.factor %>% as.numeric)
+
+UB.ICD9.clean
+```
+
+```{r}
+temp.ICD9 <- comorbidity(UB.ICD9.clean, id = 'group_id', code = 'ICD9', map = 'charlson_icd9_quan', assign0 = FALSE)
+ICD9 <- UB.ICD9.clean %>%
+    left_join(., temp.ICD9, by = 'group_id') %>%
+    separate(group, c('RFA_ID', 'ADMYEAR', 'ADMMTH'), sep = '~') %>%
+    mutate(RFA_ID = as.numeric(RFA_ID),
+           ADMYEAR = as.numeric(ADMYEAR),
+           ADMMTH = as.numeric(ADMMTH)) %>%
+    arrange(RFA_ID, ADMYEAR, ADMMTH) %>%
+    dplyr::select(RFA_ID, time_dx_admission, dx_yr, dx_mth, ADMYEAR, ADMMTH,
+                  mi, chf, pvd, cevd, dementia, cpd, rheumd, pud, mld, diab,
+                  diabwc, hp, rend, canc, msld, metacanc, aids)
+
+colnames(ICD9)[7:(7+16)] <- paste0(colnames(ICD9)[7:(7+16)], '9')
+ICD9
+```
+
+```{r}
+UB.ICD10.clean <- UB.select %>%
+  # calculate time from diagnosis to admission
+  left_join(., DHEC_cases_clean, by = 'RFA_ID') %>%
+  dplyr::select(c(RFA_ID, SDIAG10_1, SDIAG10_2, SDIAG10_3, SDIAG10_4, SDIAG10_5, SDIAG10_6, SDIAG10_7, SDIAG10_8, SDIAG10_9, SDIAG10_10, SDIAG10_11, SDIAG10_12, SDIAG10_13, SDIAG10_14, dx_yr, dx_mth, ADMYEAR, ADMMTH)) %>%
+  mutate(time_dx_admission = ADMYEAR * 365.25 + ADMMTH * 30 - dx_yr * 365.25 - dx_mth * 30) %>%
+  arrange(RFA_ID, ADMYEAR, ADMMTH) %>%
+  gather(., key = 'condition', value = 'ICD10', SDIAG10_1:SDIAG10_14, factor_key = T, na.rm = T) %>%
+  arrange(RFA_ID, ADMYEAR, ADMMTH) %>%
+  filter(ICD10 != '') %>%
+  dplyr::select(-c(condition)) %>%
+  mutate(group = paste(RFA_ID, ADMYEAR, ADMMTH, sep = '~')) %>%
+  mutate(group_id = group %>% as.factor %>% as.numeric)
+
+UB.ICD10.clean
+```
+
+```{r}
+temp.ICD10 <- comorbidity(UB.ICD10.clean, id = 'group_id', code = 'ICD10', map = 'charlson_icd10_quan', assign0 = FALSE)
+ICD10 <- UB.ICD10.clean %>%
+    left_join(., temp.ICD10, by = 'group_id') %>%
+    separate(group, c('RFA_ID', 'ADMYEAR', 'ADMMTH'), sep = '~') %>%
+    mutate(RFA_ID = as.numeric(RFA_ID),
+           ADMYEAR = as.numeric(ADMYEAR),
+           ADMMTH = as.numeric(ADMMTH)) %>%
+    arrange(RFA_ID, ADMYEAR, ADMMTH) %>%
+    dplyr::select(RFA_ID, time_dx_admission, dx_yr, dx_mth, ADMYEAR, ADMMTH,
+                  mi, chf, pvd, cevd, dementia, cpd, rheumd, pud, mld, diab,
+                  diabwc, hp, rend, canc, msld, metacanc, aids)
+
+colnames(ICD10)[7:(7+16)] <- paste0(colnames(ICD10)[7:(7+16)], '10')
+ICD10
+```
+
+```{r}
+ICD <- full_join(ICD9, ICD10, by = c('RFA_ID', 'ADMYEAR', 'ADMMTH', 'time_dx_admission', 'dx_yr', 'dx_mth')) %>%
+    arrange(RFA_ID, ADMYEAR, ADMMTH)
+ICD[is.na(ICD)] <- 0
+ICD <- ICD %>%
+  mutate(mi = mi9 | mi10,
+         chf = chf9 | chf10,
+         pvd = pvd9 | pvd10,
+         cevd = cevd9 | cevd10,
+         dementia = dementia9 | dementia10,
+         cpd = cpd9 | cpd10,
+         rheumd = rheumd9 | rheumd10,
+         pud = pud9 | pud10,
+         ld = mld9 | mld10 | msld9 | msld10, # all liver disease
+         diab = diab9 | diab10 | diabwc9 | diabwc10, # diabetes with + without complications
+         hp = hp9 | hp10,
+         rend = rend9 | rend10,
+         canc = canc9 | canc10 | metacanc9 | metacanc10, # cancer + metacancer
+         aids = aids9 | aids10) %>%
+  dplyr::select(RFA_ID, ADMYEAR, ADMMTH, mi:aids) %>%
+  mutate_if(is.logical, as.numeric) %>%
+  arrange(RFA_ID, ADMYEAR, ADMMTH) %>%
+  distinct()
+ICD %>% filter(RFA_ID == 402)
+```
+
+```{r}
+ICD.combine <- ICD %>%
+  # calculate time from diagnosis to admission
+  left_join(., DHEC_cases_clean, by = 'RFA_ID') %>%
+  dplyr::select(c(RFA_ID:aids, dx_yr, dx_mth)) %>%
+  mutate(time_dx_admission = ADMYEAR * 365.25 + ADMMTH * 30 - dx_yr * 365.25 - dx_mth * 30) %>%
+  dplyr::select(c(RFA_ID, time_dx_admission, mi:aids)) %>%
+    filter(RFA_ID %in% DHEC_cases_clean$RFA_ID)
+ICD.combine
+```
+
+#### Mental Health
+
+```{r}
+#clean up mental health data
+Mental_health <- read.csv('C:/Users/xiaoj/OneDrive - University of South Carolina/Desktop/Jiayang Xiao_RA/VS_reproduce/mental_health.csv',
+                          colClasses = c(ICD9 = 'character', ICD10 = 'character'))
+Mental_health <- Mental_health %>% 
+  mutate(ICD9 = gsub('[.]', '', ICD9),
+         ICD10 = gsub('[.]', '', ICD10))
+Mental_health$Diagnosis <- paste0(Mental_health$Diagnosis, 1:55)
+Mental_health
+```
+
+```{r}
+UB.ICD9.mental <- UB.ICD9.clean
+
+for (i in 1:nrow(Mental_health)) {
+  if (Mental_health$ICD9[i] != ''){
+    UB.ICD9.mental[Mental_health$Diagnosis[i]] <- startsWith(UB.ICD9.clean$ICD9, Mental_health$ICD9[i])
+  }
+}
+
+UB.ICD9.mental <- UB.ICD9.mental %>%
+  mutate(Depression = as.numeric(Depression1 | Depression2),
+         Anxiety = as.numeric(Anxiety3 | Anxiety4),
+         `Psychiatric disorder` = as.numeric(`Psychiatric disorder6` | `Psychiatric disorder7` | `Psychiatric disorder8` |
+                                               `Psychiatric disorder9` | `Psychiatric disorder10` | `Psychiatric disorder11` | 
+                                               `Psychiatric disorder12` | `Psychiatric disorder13` | `Psychiatric disorder14` | 
+                                               `Psychiatric disorder15` | `Psychiatric disorder16`),
+         `Alcohol use` = as.numeric(`Alcohol use17` | `Alcohol use18` | `Alcohol use19` | `Alcohol use20` |
+                                      `Alcohol use21` | `Alcohol use22` | `Alcohol use23` | `Alcohol use25`),
+         `Tobacco use` = as.numeric(`Tobacco use26`),
+         `Illicit drug use` = as.numeric(`Illicit drug use28` | `Illicit drug use29` | `Illicit drug use30` |
+                                           `Illicit drug use31` | `Illicit drug use32` | `Illicit drug use33` |
+                                           `Illicit drug use34` | `Illicit drug use35` | `Illicit drug use36` |
+                                           `Illicit drug use37` | `Illicit drug use38` | `Illicit drug use39` |
+                                           `Illicit drug use40` | `Illicit drug use41` | `Illicit drug use42` | 
+                                           `Illicit drug use43` | `Illicit drug use44` | `Illicit drug use45` |
+                                           `Illicit drug use46` | `Illicit drug use47` | `Illicit drug use48` | 
+                                           `Illicit drug use49` | `Illicit drug use50` | `Illicit drug use51` | 
+                                           `Illicit drug use52` | `Illicit drug use53` | `Illicit drug use54` |
+                                           `Illicit drug use55`)) %>%
+  dplyr::select(RFA_ID, ADMYEAR, ADMMTH, time_dx_admission, Depression, Anxiety, `Psychiatric disorder`,
+                `Alcohol use`, `Tobacco use`, `Illicit drug use`)
+
+UB.ICD9.mental
+```
+
+```{r}
+UB.ICD10.mental <- UB.ICD10.clean
+
+for (i in 1:nrow(Mental_health)) {
+  if (Mental_health$ICD10[i] != ''){
+    UB.ICD10.mental[Mental_health$Diagnosis[i]] <- startsWith(UB.ICD10.clean$ICD10, Mental_health$ICD10[i])
+  }
+}
+
+UB.ICD10.mental <- UB.ICD10.mental %>%
+  mutate(Depression = as.numeric(Depression1),
+         Anxiety = as.numeric(Anxiety3 | Anxiety4 | Anxiety5),
+         `Psychiatric disorder` = as.numeric(`Psychiatric disorder6` | `Psychiatric disorder12` |
+                                               `Psychiatric disorder13` | `Psychiatric disorder14` | 
+                                               `Psychiatric disorder15` | `Psychiatric disorder16`),
+         `Alcohol use` = as.numeric(`Alcohol use17` | `Alcohol use18` | `Alcohol use19` | `Alcohol use20` |
+                                      `Alcohol use21` | `Alcohol use22` | `Alcohol use23` | `Alcohol use24` | `Alcohol use25`),
+         `Tobacco use` = as.numeric(`Tobacco use26` | `Tobacco use27`),
+         `Illicit drug use` = as.numeric(`Illicit drug use28` | `Illicit drug use29` | `Illicit drug use30` |
+                                           `Illicit drug use31` | `Illicit drug use32` | `Illicit drug use33`)) %>%
+  dplyr::select(RFA_ID, ADMYEAR, ADMMTH, time_dx_admission, Depression, Anxiety, `Psychiatric disorder`,
+                `Alcohol use`, `Tobacco use`, `Illicit drug use`)
+
+UB.ICD10.mental
+```
+
+```{r}
+ICD.mental <- full_join(UB.ICD9.mental, UB.ICD10.mental, by = c('RFA_ID', 'ADMYEAR', 'ADMMTH', 'time_dx_admission')) %>% arrange(RFA_ID, ADMYEAR, ADMMTH)
+ICD.mental[is.na(ICD.mental)] <- 0
+
+ICD.mental.combine <- ICD.mental %>%
+  mutate(Depression = Depression.x | Depression.y,
+         Anxiety = Anxiety.x | Anxiety.y,
+         `Psychiatric disorder` = `Psychiatric disorder.x` | `Psychiatric disorder.y`,
+         `Alcohol use` = `Alcohol use.x` | `Alcohol use.y`,
+         `Tobacco use` = `Tobacco use.x` | `Tobacco use.y`,
+         `Illicit drug use` = `Illicit drug use.x` | `Illicit drug use.y`) %>%
+  dplyr::select(RFA_ID, ADMYEAR, ADMMTH, time_dx_admission, Depression, Anxiety, `Psychiatric disorder`,
+                `Alcohol use`, `Tobacco use`, `Illicit drug use`) %>%
+  mutate_if(is.logical, as.numeric) %>%
+    distinct() %>%
+    filter(RFA_ID %in% DHEC_cases_clean$RFA_ID)
+
+ICD.mental.combine
+```
+
+
+```{r}
+comorbidity_cohort <- data.frame()
+
+for (i in 1:length(unique(ICD.combine$RFA_ID))) {
+    
+    temp_ICD.combine <- ICD.combine[ICD.combine$RFA_ID == unique(ICD.combine$RFA_ID)[i],]
+    
+    if (nrow(temp_ICD.combine) == 1) {next}
+    for (j in 2:nrow(temp_ICD.combine)) {
+        
+        for (k in c('mi', 'chf', 'pvd', 'cevd', 'dementia', 'cpd', 'rheumd', 'pud', 'ld', 'diab',
+                  'hp', 'rend', 'canc', 'aids')) {
+            temp_ICD.combine[[k]][j] <- ifelse(sum(temp_ICD.combine[[k]][1:(j-1)])>=1, 1, temp_ICD.combine[[k]][j])
+        }
+    }
+    
+    comorbidity_cohort <- rbind(comorbidity_cohort, temp_ICD.combine)
+}
+
+comorbidity_cohort <- DHEC_tests_VL %>%
+    group_by(RFA_ID) %>%
+    summarize(last_date = max(TIME_DXDATE_TESTDATE)) %>%
+    left_join(comorbidity_cohort, ., by = 'RFA_ID') %>%
+    filter(last_date >= time_dx_admission)
+comorbidity_cohort
+```
+
+```{r}
+mental_cohort <- ICD.mental.combine
+
+mental_cohort <- DHEC_tests_VL %>%
+    group_by(RFA_ID) %>%
+    summarize(last_date = max(TIME_DXDATE_TESTDATE)) %>%
+    left_join(mental_cohort, ., by = 'RFA_ID') %>%
+    filter(last_date >= time_dx_admission) %>%
+    dplyr::select(-c(ADMYEAR, ADMMTH))
+mental_cohort
+```
+
+
+### Analysis
+
+#### Cohort Extraction
+
+```{r}
+#participants with follow-up time 5 years
+follow_up_VL <- DHEC_tests_VL %>% group_by(RFA_ID) %>% summarise(max = max(TIME_DXDATE_TESTDATE)) %>% filter(max >= 1827)
+follow_up_VL
+VL_cohort <- DHEC_tests_VL %>% filter(RFA_ID%in%follow_up_VL$RFA_ID)
+
+VL_cohort
+VL_cohort$RFA_ID %>% unique %>% length
+```
+
+```{r}
+
+VR_data <- VL_cohort %>%
+    mutate(VS = ifelse(VL == 200, 1, 0)) 
+
+#Get the first VS and plus 360 days. Only define VR after that
+first_VS <- VR_data %>% 
+  arrange(RFA_ID,TIME_DXDATE_TESTDATE) %>% 
+  filter(VS==1) %>% 
+  group_by(RFA_ID) %>% 
+  filter(row_number()==1) %>% 
+  mutate(time_to_first_VS=TIME_DXDATE_TESTDATE) %>% #get time to first VS
+  dplyr::select(RFA_ID,time_to_first_VS)
+
+
+
+VR_data$RFA_ID_forward1 <- c(0, VR_data$RFA_ID[1:(nrow(VR_data)-1)])
+VR_data$TIME_DXDATE_TESTDATE_forward1 <- c(0, VR_data$TIME_DXDATE_TESTDATE[1:(nrow(VR_data)-1)])
+VR_data$VS_forward1 <- c(0, VR_data$VS[1:(nrow(VR_data)-1)])
+
+VR_data$RFA_ID_forward2 <- c(0,0, VR_data$RFA_ID[1:(nrow(VR_data)-2)])
+VR_data$VS_forward2 <- c(0,0, VR_data$VS[1:(nrow(VR_data)-2)])
+
+
+VR_data$RFA_ID_backward1 <- c(VR_data$RFA_ID[2:(nrow(VR_data))], 0)
+VR_data$VS_backward1 <- c(VR_data$VS[2:(nrow(VR_data))], 0)
+VR_data$TIME_DXDATE_TESTDATE_backward1 <- c(VR_data$TIME_DXDATE_TESTDATE[2:(nrow(VR_data))], 0)
+
+VR_data <- VR_data %>%
+    mutate(VR = ifelse(RFA_ID == RFA_ID_forward1 &
+                           RFA_ID == RFA_ID_forward2 &
+                           RFA_ID == RFA_ID_backward1 &
+                           VS_forward1 == 1 &
+                           VS_forward2 == 1 &
+                           VS == 0 &
+                           VS_backward1 == 0 &
+                           TIME_DXDATE_TESTDATE - TIME_DXDATE_TESTDATE_forward1 >= 90,
+                       1, 0)) %>%
+   mutate(VL_jump = ifelse(RFA_ID == RFA_ID_forward1 &
+                           RFA_ID == RFA_ID_backward1 &
+                           VS_forward1 == 1 &
+                           VS == 0 &
+                           VS_backward1 == 1 &
+                           TIME_DXDATE_TESTDATE - TIME_DXDATE_TESTDATE_forward1 >= 30 &
+                           TIME_DXDATE_TESTDATE_backward1 - TIME_DXDATE_TESTDATE >= 30 & 
+                           VL<1000, #restrict VL less than 1000 as VB
+                       1, 0)) %>%
+  mutate(VL_jump_high = ifelse(RFA_ID == RFA_ID_forward1 &
+                           RFA_ID == RFA_ID_backward1 &
+                           VS_forward1 == 1 &
+                           VS == 0 &
+                           VS_backward1 == 1 &
+                           TIME_DXDATE_TESTDATE - TIME_DXDATE_TESTDATE_forward1 >= 30 &
+                           TIME_DXDATE_TESTDATE_backward1 - TIME_DXDATE_TESTDATE >= 30 & 
+                           VL>=1000,
+                       1, 0)) %>% 
+    dplyr::select(RFA_ID:VS, VR, VL_jump,VL_jump_high)  
+    
+VR_data <- VR_data %>% left_join(first_VS,by="RFA_ID") %>% 
+    mutate(VR=ifelse(TIME_DXDATE_TESTDATE<=time_to_first_VS+360,0,VR)) %>% 
+    filter(!is.na(time_to_first_VS)) %>%   #participants should have at least one VS 
+  filter(time_to_first_VS<=TIME_DXDATE_TESTDATE)
+
+
+VR_data$RFA_ID %>% unique %>% length
+# count <- VL_data %>% 
+#   group_by(RFA_ID) %>% 
+#   summarise(n=n())
+# summary(count$n)
+```
+
+
+```{r}
+CD4_cohort <- DHEC_tests_CD4 %>% filter(RFA_ID%in%VR_data$RFA_ID)
+
+CD4_cohort
+CD4_cohort$RFA_ID %>% unique %>% length
+```
+
+
+```{r}
+# comorbidity_cohort <- data.frame()
+# 
+# for (i in 1:length(unique(ICD.combine$RFA_ID))) {
+#     
+#     temp_ICD.combine <- ICD.combine[ICD.combine$RFA_ID == unique(ICD.combine$RFA_ID)[i],]
+#     
+#     if (nrow(temp_ICD.combine) == 1) {next}
+#     for (j in 2:nrow(temp_ICD.combine)) {
+#         
+#         for (k in c('mi', 'chf', 'pvd', 'cevd', 'dementia', 'cpd', 'rheumd', 'pud', 'ld', 'diab',
+#                   'hp', 'rend', 'canc', 'aids')) {
+#             temp_ICD.combine[[k]][j] <- ifelse(sum(temp_ICD.combine[[k]][1:(j-1)])>=1, 1, temp_ICD.combine[[k]][j])
+#         }
+#     }
+#     
+#     comorbidity_cohort <- rbind(comorbidity_cohort, temp_ICD.combine)
+# }
+# 
+# comorbidity_cohort <- DHEC_tests_VL %>%
+#     group_by(RFA_ID) %>%
+#     summarize(last_date = max(TIME_DXDATE_TESTDATE)) %>%
+#     left_join(comorbidity_cohort, ., by = 'RFA_ID') %>%
+#     filter(last_date >= time_dx_admission)
+# comorbidity_cohort
+```
+
+
+
+
+```{r}
+demo_predictors <- DHEC_cases_clean %>%
+    dplyr::select(RFA_ID, agegp:risk, region)
+demo_predictors
+```
+
+### CLuster by VL
+```{r}
+VL_time <- VR_data %>% arrange(RFA_ID,TIME_DXDATE_TESTDATE) %>% 
+  mutate(time=TIME_DXDATE_TESTDATE)
+
+```
+
+```{r}
+library(tsibble)
+VL_t <- as_tsibble(VL_time %>% distinct(RFA_ID, time, .keep_all = TRUE),
+                   key = RFA_ID,
+                   index = time,
+                   regular = FALSE)
+
+VL_t <- VL_t %>%
+    mutate(logVL = log(VL))
+
+VL_t %>% dplyr::select(RFA_ID, time, logVL, VS)
+
+VL_t$RFA_ID %>% unique %>% length  
+```
+
+```{r}
+df <- VL_t %>%  add_n_obs() #%>% filter(n_obs > 3)
+set.seed(132)
+df %>%
+    mutate(RFA_ID = as.factor(RFA_ID)) %>%
+    sample_n_keys(size = 10) %>%
+    ggplot(aes(x = time, y = logVL,
+               group = RFA_ID, color = RFA_ID)) + 
+    geom_line()
+
+```
+
+```{r}
+df2 <- df %>%
+    dplyr::select(RFA_ID, time, logVL) %>%
+    as_tibble()
+
+uid <- unique(df2$RFA_ID)
+N <- length(uid)
+log_VL <- rep(0,N)
+Time <- rep(0,N)
+
+for (k in 1:N) {
+    log_VL[k] <- df2 %>%
+        filter(RFA_ID == uid[k]) %>%
+        dplyr::select(logVL) %>%
+        pull() %>%
+        list()
+    Time[k] <- df2 %>% 
+        filter(RFA_ID == uid[k]) %>%
+        dplyr::select(time) %>%
+        pull() %>%
+        list()
+}
+df3_VL <- tibble(uid, log_VL, Time)
+glimpse(df3_VL)
+```
+
+
+
+### K=4
+```{r}
+#k=4
+fclust <- fdapace::FClust(df3_VL$log_VL, df3_VL$Time,k=4,
+                 cmethod = "EMCluster",
+                 list(dataType='Sparse'))
+
+# new <- df2_temp %>% mutate(cluster=fclust$cluster)
+
+df_temp <- data.frame(df3_VL$uid, fclust$cluster) 
+colnames(df_temp) <- c('RFA_ID', 'cluster')
+
+
+newdata <- df2 %>% filter(RFA_ID%in%df_temp$RFA_ID) %>% left_join(df_temp,by="RFA_ID")
+sample<-newdata %>% group_by(cluster) %>% slice_sample(n=10,replace = FALSE)
+newdata %>%
+  filter(RFA_ID%in%sample$RFA_ID) %>% 
+    mutate(RFA_ID = as.factor(RFA_ID),cluster=as.factor(cluster)) %>%
+    ggplot(aes(x = time, y = logVL,
+               group = RFA_ID, color = cluster)) + 
+    geom_line()
+
+
+mean_data <- newdata %>%
+  group_by(cluster,time) %>%
+  summarize(mean_value = mean(logVL))
+
+ggplot(mean_data, aes(x = time, y =  mean_value)) + 
+  #geom_line(aes(color = as.factor(cluster)))+
+  geom_smooth(aes(group=cluster,color = as.factor(cluster)),method = "loess",se=F)
+
+```
+
+
+
+### CLuster by CD4
+```{r}
+CD4_time <- CD4_cohort %>% arrange(RFA_ID,TIME_DXDATE_TESTDATE) %>% 
+  mutate(time=TIME_DXDATE_TESTDATE)
+
+```
+
+```{r}
+
+CD4_t <- as_tsibble(CD4_time %>% distinct(RFA_ID, time, .keep_all = TRUE),
+                   key = RFA_ID,
+                   index = time,
+                   regular = FALSE)
+
+CD4_t <- CD4_t %>%
+    mutate(logCD4 = log(CD4))
+
+CD4_t %>% dplyr::select(RFA_ID, time, logCD4,)
+
+CD4_t$RFA_ID %>% unique %>% length  
+```
+
+```{r}
+df <- CD4_t %>%  add_n_obs() #%>% filter(n_obs > 3)
+set.seed(132)
+df %>%
+    mutate(RFA_ID = as.factor(RFA_ID)) %>%
+    sample_n_keys(size = 10) %>%
+    ggplot(aes(x = time, y = logCD4,
+               group = RFA_ID, color = RFA_ID)) + 
+    geom_line()
+
+```
+
+```{r}
+df2 <- df %>%
+  filter(logCD4!=-Inf) %>% 
+    dplyr::select(RFA_ID, time, logCD4) %>%
+    as_tibble()
+
+uid <- unique(df2$RFA_ID)
+N <- length(uid)
+log_CD4 <- rep(0,N)
+Time <- rep(0,N)
+
+for (k in 1:N) {
+    log_CD4[k] <- df2 %>%
+        filter(RFA_ID == uid[k]) %>%
+        dplyr::select(logCD4) %>%
+        pull() %>%
+        list()
+    Time[k] <- df2 %>% 
+        filter(RFA_ID == uid[k]) %>%
+        dplyr::select(time) %>%
+        pull() %>%
+        list()
+}
+df3_CD4 <- tibble(uid, log_CD4, Time)
+glimpse(df3_CD4)
+```
+
+### K=4
+```{r}
+#k=4
+fclust_CD4 <- fdapace::FClust(df3_CD4$log_CD4, df3_CD4$Time,k=4,
+                 cmethod = "EMCluster",
+                 list(dataType='Sparse'))
+
+# new <- df2_temp %>% mutate(cluster=fclust$cluster)
+
+df_temp_1 <- data.frame(df3_CD4$uid, fclust_CD4$cluster) 
+colnames(df_temp_1) <- c('RFA_ID', 'CD4_cluster')
+
+newdata_CD4 <- df2 %>% filter(RFA_ID%in%df_temp_1$RFA_ID) %>% left_join(df_temp_1,by="RFA_ID")
+
+
+```
+
+```{r}
+df3_VL_filter<-df3_VL %>% filter(uid%in%df3_CD4$uid)
+fpca_result_VL <- fdapace::FPCA(df3_VL_filter$log_VL, df3_VL_filter$Time, list(dataType='Sparse')) 
+fpca_result_CD4 <- fdapace::FPCA(df3_CD4$log_CD4, df3_CD4$Time, list(dataType='Sparse')) 
+
+
+
+scores_matrix_VL <- fpca_result_VL$xiEst 
+
+scores_matrix_CD4 <- fpca_result_CD4$xiEst 
+
+combine_score_matrix<-cbind(scores_matrix_VL,scores_matrix_CD4)
+
+
+
+
+```
+
+```{r}
+library(EMCluster)
+
+init_em <- init.EM(combine_score_matrix, nclass = 4) 
+
+
+em_result <- emcluster(combine_score_matrix, init_em, assign.class = TRUE)
+
+em_result$class
+
+
+df_temp_2 <- data.frame(df3_CD4$uid, em_result$class) 
+colnames(df_temp_2) <- c('RFA_ID', 'combine_cluster')
+```
+
+```{r}
+#### K-means based on VL FPCA scores
+
+fpca_result_VL_whole <- fdapace::FPCA(df3_VL$log_VL, df3_VL$Time, list(dataType='Sparse')) 
+scores_matrix_VL_whole <- fpca_result_VL_whole$xiEst 
+
+kmeans_fpca_VL <- kmeans(scores_matrix_VL_whole, centers = clusters, nstart = 20)
+
+```
+
+
+
+```{r}
+analysis <- newdata %>% group_by(RFA_ID) %>% filter(row_number()==1) %>% ungroup() %>% left_join(.,demo_predictors %>% distinct(),by="RFA_ID") %>% 
+  mutate(cluster=as.factor(cluster)) %>% 
+  left_join(newdata_CD4 %>% dplyr::select(RFA_ID,CD4_cluster) %>% group_by(RFA_ID) %>% filter(row_number()==1) %>% ungroup(),by="RFA_ID") %>% 
+  mutate(CD4_cluster=as.factor(CD4_cluster)) %>% 
+  left_join(df_temp_2, by="RFA_ID")
+
+table(analysis$cluster,analysis$combine_cluster)
+```
+
+
+```{r}
+#Find the first 1 and last 1 in each series
+new_VR <- VR_data %>% 
+  group_by(RFA_ID) %>% 
+  mutate(lag_VS=lag(VS,default = first(VS)),
+         temp=ifelse(VS==lag_VS,0,1)) %>% 
+  mutate(grp=cumsum(temp)) %>%
+  ungroup() %>% 
+  filter(VS!=0) %>% 
+  group_by(RFA_ID,grp) %>% #get the first and last row
+  filter(row_number()==1 | row_number()==n()) %>% 
+  mutate(lead_TIME_DXDATE_TESTDATE=lead(TIME_DXDATE_TESTDATE,default = last(TIME_DXDATE_TESTDATE))) %>% 
+  filter(row_number()==1) %>% 
+  ungroup() %>% 
+  mutate(VS_period=lead_TIME_DXDATE_TESTDATE-TIME_DXDATE_TESTDATE) %>% 
+  group_by(RFA_ID) %>% 
+  summarise(sum_VS_time=sum(VS_period))
+
+new_VR <- VR_data %>% 
+  group_by(RFA_ID) %>% 
+  mutate(lead_TIME_DXDATE_TESTDATE=lead(TIME_DXDATE_TESTDATE,default = last(TIME_DXDATE_TESTDATE))) %>% 
+  filter(VS!=0) %>% 
+  mutate(VS_period=lead_TIME_DXDATE_TESTDATE-TIME_DXDATE_TESTDATE) %>% 
+  group_by(RFA_ID) %>% 
+  summarise(sum_VS_time=sum(VS_period))
+
+allfl_time <- VR_data %>% 
+  group_by(RFA_ID) %>% 
+  filter(row_number()==n()) %>% 
+  ungroup() %>% 
+  dplyr::select(RFA_ID,TIME_DXDATE_TESTDATE) %>% 
+  dplyr::rename(fl_time=TIME_DXDATE_TESTDATE)
+
+```
+
+
+
+```{r}
+#get other VL information
+VL_predictors <- VR_data %>% 
+  group_by(RFA_ID) %>%
+    summarise(n_VS = sum(VS),
+              n_VR = sum(VR),
+              n_VL_jump=sum(VL_jump),
+              n_VL_jump_high=sum(VL_jump_high),
+              max_VL = max(VL),
+              min_VL = min(VL),
+              mean_VL = mean(VL),
+              P2_VL = quantile(VL, probs = 0.02),
+              P5_VL = quantile(VL, probs = 0.05),
+              P95_VL = quantile(VL, probs = 0.95),
+              P98_VL = quantile(VL, probs = 0.98)) %>% 
+  ungroup() 
+
+baseline_VL <- VR_data %>% 
+  group_by(RFA_ID) %>% 
+  filter(row_number()==2) %>% 
+  dplyr::select(RFA_ID,VL) %>% 
+  dplyr::rename(baseline_VL = VL)
+
+
+last_VL <- VR_data %>% 
+  group_by(RFA_ID) %>% 
+  filter(row_number()==n()) %>% 
+  dplyr::select(RFA_ID,VL) %>% 
+  dplyr::rename(last_VL = VL)
+  
+```
+
+```{r}
+#get CD4 information
+timerange <- VR_data %>% distinct(RFA_ID,.keep_all = T) %>% 
+  dplyr::select(RFA_ID,time_to_first_VS) %>%
+  left_join(allfl_time,by="RFA_ID")
+
+baseline_CD4 <-  timerange %>% left_join(CD4_cohort,by="RFA_ID") %>% 
+  filter(TIME_DXDATE_TESTDATE<=fl_time & TIME_DXDATE_TESTDATE>=time_to_first_VS) %>%
+  group_by(RFA_ID) %>% 
+  filter(row_number()==1) %>% 
+  dplyr::select(RFA_ID,CD4) %>% 
+  dplyr::rename(baseline_CD4 = CD4)
+
+CD4_predictors <- timerange %>% left_join(CD4_cohort,by="RFA_ID") %>% 
+  filter(TIME_DXDATE_TESTDATE<=fl_time & TIME_DXDATE_TESTDATE>=time_to_first_VS) %>% 
+  group_by(RFA_ID) %>%
+    summarize(max_CD4 = max(CD4),
+              min_CD4 = min(CD4),
+              mean_CD4 = mean(CD4),
+              P2_CD4 = quantile(CD4, probs = 0.02),
+              P5_CD4 = quantile(CD4, probs = 0.05),
+              P95_CD4 = quantile(CD4, probs = 0.95),
+              P98_CD4 = quantile(CD4, probs = 0.98)) %>% 
+  ungroup() 
+
+last_CD4 <- timerange %>% left_join(CD4_cohort,by="RFA_ID") %>% 
+  filter(TIME_DXDATE_TESTDATE<=fl_time & TIME_DXDATE_TESTDATE>=time_to_first_VS) %>% 
+  group_by(RFA_ID) %>% 
+  filter(row_number()==n()) %>% 
+  dplyr::select(RFA_ID,CD4) %>% 
+  dplyr::rename(last_CD4 = CD4)
+
+```
+
+```{r}
+new_CD4 <- timerange %>% left_join(CD4_cohort,by="RFA_ID") %>% 
+  filter(TIME_DXDATE_TESTDATE<=fl_time & TIME_DXDATE_TESTDATE>=time_to_first_VS) %>% 
+  group_by(RFA_ID) %>% 
+  mutate(lead_TIME_DXDATE_TESTDATE=lead(TIME_DXDATE_TESTDATE,default = last(TIME_DXDATE_TESTDATE))) %>% 
+  filter(CD4<200) %>% 
+  mutate(lowCD4_period=lead_TIME_DXDATE_TESTDATE-TIME_DXDATE_TESTDATE) %>% 
+  group_by(RFA_ID) %>% 
+  summarise(sum_lowCD4_time=sum(lowCD4_period))
+
+```
+
+
+```{r}
+mental_predictors <- mental_cohort %>% 
+    filter(time_dx_admission <= 0) %>%
+    group_by(RFA_ID) %>%
+    summarise_all(sum) %>%
+    dplyr::select(RFA_ID, Depression:`Illicit drug use`) %>% 
+    mutate(across(2:7, ~ifelse( .x != 0, 1,0))) %>% 
+    dplyr::select(RFA_ID,`Alcohol use`:`Illicit drug use`)
+mental_predictors
+```
+
+```{r}
+comorbidity_predictors <- comorbidity_cohort %>%
+    filter(time_dx_admission<= 0) %>%
+    group_by(RFA_ID) %>%
+    summarise_all(sum) %>%
+    dplyr::select(RFA_ID, mi:aids) %>% 
+  mutate(across(2:15, ~ifelse( .x != 0, 1,0)))
+comorbidity_predictors
+```
+
+
+```{r}
+table1 <- analysis %>% 
+  left_join(new_VR,by="RFA_ID") %>% 
+  left_join(allfl_time,by="RFA_ID") %>% 
+  left_join(baseline_VL,by="RFA_ID") %>%
+  left_join(last_VL,by="RFA_ID") %>%
+  left_join(VL_predictors,by="RFA_ID") %>% 
+  left_join(baseline_CD4,by="RFA_ID") %>% 
+  left_join(last_CD4,by="RFA_ID") %>% 
+  left_join(CD4_predictors,by="RFA_ID") %>% 
+  left_join(new_CD4,by="RFA_ID") %>% 
+  left_join(mental_predictors,by="RFA_ID") %>% 
+  left_join(comorbidity_predictors,by="RFA_ID") %>% 
+   mutate_at(c("mi", "chf","pvd","cevd","dementia","cpd","rheumd","pud","ld","diab","hp","rend","canc","aids"),~replace_na(.,0)) %>% 
+  mutate(N_comorbidity=mi+chf+pvd+cevd+dementia+cpd+rheumd+pud+ld+diab+hp+rend+canc+aids) %>% 
+  mutate(N_comorbidity_c=case_when(N_comorbidity==0 ~ "=0",
+                                   N_comorbidity==1 ~ "=1",
+                                   N_comorbidity>=2 ~ ">=2")) %>% 
+  dplyr::select(-c(mi,chf,pvd,cevd,dementia,cpd,rheumd,pud,ld,diab,hp,rend,canc,aids,N_comorbidity)) %>% 
+  mutate_at(c("Alcohol use","Tobacco use","Illicit drug use"),~replace_na(.,0)) %>% 
+  mutate(percent_VS=round(sum_VS_time/fl_time,3)) %>% 
+  mutate(baseline_VL_cat=case_when(baseline_VL <= 200 ~ '<=200',
+                                   baseline_VL >200 & baseline_VL <= 10000 ~ '200-10000',
+                                   baseline_VL >10000 & baseline_VL <= 100000 ~ '10000-100000',
+                                   baseline_VL > 100000 ~ '>100000'),
+         last_VL_cat=case_when(last_VL <= 200 ~ '<=200',
+                                   last_VL >200 & last_VL <= 10000 ~ '200-10000',
+                                   last_VL >10000 & last_VL <= 100000 ~ '10000-100000',
+                                   last_VL > 100000 ~ '>100000'),
+         max_VL_cat=case_when(max_VL <= 200 ~ '<=200',
+                                   max_VL >200 & max_VL <= 10000 ~ '200-10000',
+                                   max_VL >10000 & max_VL <= 100000 ~ '10000-100000',
+                                   max_VL > 100000 ~ '>100000'),
+         min_VL_cat=case_when(min_VL <= 200 ~ '<=200',
+                                   min_VL >200 & min_VL <= 10000 ~ '200-10000',
+                                   min_VL >10000 & min_VL <= 100000 ~ '10000-100000',
+                                   min_VL > 100000 ~ '>100000'),
+         mean_VL_cat=case_when(mean_VL <= 200 ~ '<=200',
+                                   mean_VL >200 & mean_VL <= 10000 ~ '200-10000',
+                                   mean_VL >10000 & mean_VL <= 100000 ~ '10000-100000',
+                                   mean_VL > 100000 ~ '>100000'),
+         P2_VL_cat=case_when(P2_VL <= 200 ~ '<=200',
+                                   P2_VL >200 & P2_VL <= 10000 ~ '200-10000',
+                                   P2_VL >10000 & P2_VL <= 100000 ~ '10000-100000',
+                                   P2_VL > 100000 ~ '>100000'),
+         P5_VL_cat=case_when(P5_VL <= 200 ~ '<=200',
+                                   P5_VL >200 & P5_VL <= 10000 ~ '200-10000',
+                                   P5_VL >10000 & P5_VL <= 100000 ~ '10000-100000',
+                                   P5_VL > 100000 ~ '>100000'),
+         P95_VL_cat=case_when(P95_VL <= 200 ~ '<=200',
+                                   P95_VL >200 & P95_VL <= 10000 ~ '200-10000',
+                                   P95_VL >10000 & P95_VL <= 100000 ~ '10000-100000',
+                                   P95_VL > 100000 ~ '>100000'),
+         
+         P98_VL_cat=case_when(P98_VL <= 200 ~ '<=200',
+                                   P98_VL >200 & P98_VL <= 10000 ~ '200-10000',
+                                   P98_VL >10000 & P98_VL <= 100000 ~ '10000-100000',
+                                   P98_VL > 100000 ~ '>100000'),
+         
+         percent_VS_cat=case_when(percent_VS == 0.00 ~ '0',
+                                   percent_VS >0.00 & percent_VS <= 0.25 ~ '0-0.25',
+                                   percent_VS >0.25 & percent_VS <= 0.50 ~ '0.25-0.5',
+                                   percent_VS >0.50 & percent_VS <= 0.75 ~ '0.5-0.75',
+                                   percent_VS >0.75 & percent_VS < 1 ~ '0.75-0.99',
+                                   percent_VS == 1 ~ '1'),
+         n_VR_cat=case_when(n_VR==0 ~ "#VR=0",
+                         n_VR==1 ~ "#VR=1",
+                         n_VR>1 ~ "#VR>=2"),
+         n_VL_jump_cat=case_when(n_VL_jump==0 ~ "#VL_jump=0",
+                         n_VL_jump==1 ~ "#VL_jump=1",
+                         n_VL_jump>1 ~ "#VL_jump>=2"),
+         n_VL_jump_high_cat=case_when(n_VL_jump_high==0 ~ "#VL_jump_high=0",
+                         n_VL_jump_high==1 ~ "#VL_jump_high=1",
+                         n_VL_jump_high>1 ~ "#VL_jump_high>=2"),
+         race=factor(race,levels = c("White","Black", "Hisp", "Others"), labels = c("White","Black", "Hisp", "Others")),
+         sex=factor(sex,levels = c("M","F"), labels = c("Male","Female")),
+         risk=factor(risk,levels = c("Heterosexual","MSM/IDU","MSM", "Others"), labels = c("Heterosexual","MSM/IDU","MSM", "Others")),
+         region=factor(region,levels = c("Urban","Rural"), labels = c("Urban","Rural"))
+         
+         ) %>% 
+  mutate( baseline_VL_cat=factor(baseline_VL_cat,levels = c("<=200","200-10000","10000-100000",">100000"), labels = c("<=200","200-10000","10000-100000",">100000")),
+          last_VL_cat=factor(last_VL_cat,levels = c("<=200","200-10000","10000-100000",">100000"), labels = c("<=200","200-10000","10000-100000",">100000")),
+          max_VL_cat=factor(max_VL_cat,levels = c("<=200","200-10000","10000-100000",">100000"), labels = c("<=200","200-10000","10000-100000",">100000")),
+          min_VL_cat=factor(min_VL_cat,levels = c("<=200","200-10000","10000-100000",">100000"), labels = c("<=200","200-10000","10000-100000",">100000")),
+          mean_VL_cat=factor(mean_VL_cat,levels = c("<=200","200-10000","10000-100000",">100000"), labels = c("<=200","200-10000","10000-100000",">100000")),
+          P2_VL_cat=factor(P2_VL_cat,levels = c("<=200","200-10000","10000-100000",">100000"), labels = c("<=200","200-10000","10000-100000",">100000")),
+          P5_VL_cat=factor(P5_VL_cat,levels = c("<=200","200-10000","10000-100000",">100000"), labels = c("<=200","200-10000","10000-100000",">100000")),
+          P95_VL_cat=factor(P95_VL_cat,levels = c("<=200","200-10000","10000-100000",">100000"), labels = c("<=200","200-10000","10000-100000",">100000")),
+          P98_VL_cat=factor(P98_VL_cat,levels = c("<=200","200-10000","10000-100000",">100000"), labels = c("<=200","200-10000","10000-100000",">100000")),
+          ) %>% 
+  mutate(percent_VS_cat=ifelse(max_VL_cat=="<=200","1",percent_VS_cat)) %>% 
+  mutate(percent_lowCD4=round(sum_lowCD4_time/fl_time,3)) %>% 
+  mutate(percent_lowCD4=ifelse(is.na(percent_lowCD4) & !is.na(baseline_CD4),0,percent_lowCD4)) %>% 
+  mutate(
+     baseline_CD4_cat=case_when(baseline_CD4 < 200 ~ '<200',
+                                   baseline_CD4 >=200 & baseline_CD4 <=350 ~ '200-350',
+                                   baseline_CD4 >350 & baseline_CD4 <= 500 ~ '350-500',
+                                   baseline_CD4 > 500 ~ '>500'),
+     last_CD4_cat=case_when(last_CD4 < 200 ~ '<200',
+                                   last_CD4 >=200 & last_CD4 <=350 ~ '200-350',
+                                   last_CD4 >350 & last_CD4 <= 500 ~ '350-500',
+                                   last_CD4 > 500 ~ '>500'),
+    max_CD4_cat=case_when(max_CD4 < 200 ~ '<200',
+                                   max_CD4 >=200 & max_CD4 <=350 ~ '200-350',
+                                   max_CD4 >350 & max_CD4 <= 500 ~ '350-500',
+                                   max_CD4 > 500 ~ '>500'),
+     mean_CD4_cat=case_when(mean_CD4 < 200 ~ '<200',
+                                   mean_CD4 >=200 & mean_CD4 <=350 ~ '200-350',
+                                   mean_CD4 >350 & mean_CD4 <= 500 ~ '350-500',
+                                   mean_CD4 > 500 ~ '>500'),
+     min_CD4_cat=case_when(min_CD4 < 200 ~ '<200',
+                                   min_CD4 >=200 & min_CD4 <=350 ~ '200-350',
+                                   min_CD4 >350 & min_CD4 <= 500 ~ '350-500',
+                                   min_CD4 > 500 ~ '>500'),
+    P2_CD4_cat=case_when(P2_CD4 < 200 ~ '<200',
+                                   P2_CD4 >=200 & P2_CD4 <=350 ~ '200-350',
+                                   P2_CD4 >350 & P2_CD4 <= 500 ~ '350-500',
+                                   P2_CD4 > 500 ~ '>500'),
+    P5_CD4_cat=case_when(P5_CD4 < 200 ~ '<200',
+                                   P5_CD4 >=200 & P5_CD4 <=350 ~ '200-350',
+                                   P5_CD4 >350 & P5_CD4 <= 500 ~ '350-500',
+                                   P5_CD4 > 500 ~ '>500'),
+    P95_CD4_cat=case_when(P95_CD4 < 200 ~ '<200',
+                                   P95_CD4 >=200 & P95_CD4 <=350 ~ '200-350',
+                                   P95_CD4 >350 & P95_CD4 <= 500 ~ '350-500',
+                                   P95_CD4 > 500 ~ '>500'),
+    P98_CD4_cat=case_when(P98_CD4 < 200 ~ '<200',
+                                   P98_CD4 >=200 & P98_CD4 <=350 ~ '200-350',
+                                   P98_CD4 >350 & P98_CD4 <= 500 ~ '350-500',
+                                   P98_CD4 > 500 ~ '>500'),
+    percent_lowCD4_cat=case_when(percent_lowCD4 == 0.00 ~ '0',
+                                   percent_lowCD4 >0.00 & percent_lowCD4 <= 0.25 ~ '0-0.25',
+                                   percent_lowCD4 >0.25 & percent_lowCD4 <= 0.50 ~ '0.25-0.5',
+                                   percent_lowCD4 >0.50 & percent_lowCD4 <= 0.75 ~ '0.5-0.75',
+                                   percent_lowCD4 >0.75 & percent_lowCD4 < 1 ~ '0.75-0.99',
+                                   percent_lowCD4 == 1 ~ '1')
+  ) %>% 
+  mutate(percent_lowCD4_cat=ifelse(max_CD4_cat=="<200","1",percent_lowCD4_cat)) %>% 
+  mutate(
+    baseline_CD4_cat=factor(baseline_CD4_cat,levels = c("<200","200-350","350-500",">500"), labels = c("<200","200-350","350-500",">500")),
+    last_CD4_cat=factor(last_CD4_cat,levels = c("<200","200-350","350-500",">500"), labels = c("<200","200-350","350-500",">500")),
+    mean_CD4_cat=factor(mean_CD4_cat,levels = c("<200","200-350","350-500",">500"), labels = c("<200","200-350","350-500",">500")),
+    max_CD4_cat=factor(max_CD4_cat,levels = c("<200","200-350","350-500",">500"), labels = c("<200","200-350","350-500",">500")),
+    min_CD4_cat=factor(min_CD4_cat,levels = c("<200","200-350","350-500",">500"), labels = c("<200","200-350","350-500",">500")),
+    P2_CD4_cat=factor(P2_CD4_cat,levels = c("<200","200-350","350-500",">500"), labels = c("<200","200-350","350-500",">500")),
+    P5_CD4_cat=factor(P5_CD4_cat,levels = c("<200","200-350","350-500",">500"), labels = c("<200","200-350","350-500",">500")),
+    P95_CD4_cat=factor(P95_CD4_cat,levels = c("<200","200-350","350-500",">500"), labels = c("<200","200-350","350-500",">500")),
+    P98_CD4_cat=factor(P98_CD4_cat,levels = c("<200","200-350","350-500",">500"), labels = c("<200","200-350","350-500",">500")),
+   N_comorbidity_c=factor(N_comorbidity_c,levels = c("=0","=1",">=2"), labels = c("=0","=1",">=2")),
+   `Alcohol use`=factor(`Alcohol use`,levels = c(0,1), labels = c("No.","Yes.")),
+         `Tobacco use`=factor(`Tobacco use`,levels = c(0,1), labels = c("No.","Yes.")),
+         `Illicit drug use`=factor(`Illicit drug use`,levels = c(0,1), labels = c("No.","Yes."))
+         )
+  
+```
+
+```{r}
+###add the cluster by fpca kmeans
+table1$fpca_VL_K_means <- as.factor(kmeans_fpca_VL$cluster)
+```
+
+
+```{r}
+saveRDS(table1,"C:/Jiayangdata/FPCA_clustering/1023_24_fpca_table1.rds")
+```
+
+```{r}
+sd_vl<-VR_data %>% 
+  group_by(RFA_ID) %>%
+  summarise(sd_vl=sd(VL))
+
+initial_timerange<-allfl_time %>% 
+  left_join(VR_data %>% dplyr::select(RFA_ID,time_to_first_VS) %>% distinct(),by="RFA_ID") %>% 
+  mutate(time_range=fl_time-time_to_first_VS) %>% 
+  dplyr::select(RFA_ID,time_range)
+
+df<-table1 %>% 
+  dplyr::select(RFA_ID,mean_VL,max_VL,min_VL,last_VL) %>% 
+  left_join(initial_timerange,by="RFA_ID") %>% 
+  na.omit()
+```
+
+
+## GMM
+
+```{r}
+library(mclust)
+clusters <- 4
+gmm_model <- Mclust(df %>% dplyr::select(-RFA_ID), G = clusters)
+df$GMM <- gmm_model$classification
+```
+
+
+
+## K-means
+
+```{r}
+
+kmeans_result <- kmeans(df %>% dplyr::select(-RFA_ID,-GMM), centers = clusters, nstart = 20)
+df$K_means <- as.factor(kmeans_result$cluster)
+```
+
+## Hierarchical
+
+```{r}
+dist <- dist(df %>% dplyr::select(-RFA_ID,-GMM,-K_means), method = 'euclidean')
+hclust_avg <- hclust(d=dist, method = 'average')
+cut_avg <- cutree(hclust_avg, k = clusters)
+df <- mutate(df, h_clust = cut_avg)
+```
+
+```{r}
+saveRDS(df %>% dplyr::select(RFA_ID,GMM,K_means,h_clust),"C:/Jiayangdata/FPCA_clustering/1023_24_others.rds")
+```
+
